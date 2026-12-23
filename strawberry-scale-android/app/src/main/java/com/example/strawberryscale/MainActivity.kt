@@ -20,6 +20,7 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
@@ -39,27 +40,42 @@ data class GradeStat(
     var totalWeightG: Double = 0.0
 )
 
+data class ScannedScale(
+    val device: BluetoothDevice,
+    val name: String,
+    val address: String,
+    var rssi: Int
+)
+
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
         private val SERVICE_UUID: UUID = UUID.fromString("0000ffb0-0000-1000-8000-00805f9b34fb")
         private val NOTIFY_UUID: UUID = UUID.fromString("0000ffb2-0000-1000-8000-00805f9b34fb")
         private val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
-        private const val TARGET_MAC = "D0:5C:00:0A:4E:9E"
         private const val PREFS_NAME = "strawberry_grade_prefs"
         private const val KEY_RULES = "grade_rules_json"
         private const val KEY_WINDOW_SIZE = "stable_window_size"
         private const val KEY_MAX_SPREAD = "stable_max_spread"
         private const val KEY_STATS = "grade_stats_json"
+        private const val KEY_SELECTED_MAC = "selected_scale_mac"
         private const val DEFAULT_WINDOW_SIZE = 3
         private const val DEFAULT_MAX_SPREAD = 0.5
+        private const val SCAN_TIMEOUT_MS = 8000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var bluetoothGatt: BluetoothGatt? = null
     private var isScanning = false
+    private var selectedMac: String? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+
+    private val scannedScales = linkedMapOf<String, ScannedScale>()
+    private var scanDialog: AlertDialog? = null
+    private var scanDialogAdapter: ArrayAdapter<String>? = null
+    private val scanDialogLabels = mutableListOf<String>()
+    private val scanDialogAddresses = mutableListOf<String>()
 
     private val gradeRules = mutableListOf<GradeRule>()
     private val gradeStats = linkedMapOf<String, GradeStat>()
@@ -77,11 +93,27 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var statsContainer: LinearLayout
     private lateinit var rulesContainer: LinearLayout
 
+    private val stopScanRunnable = Runnable {
+        stopBleScan()
+        if (scannedScales.isEmpty()) {
+            statusText.text = "상태: 주변 0xFFB0 저울을 찾지 못했습니다."
+            scanDialog?.dismiss()
+            Toast.makeText(this, "전원이 켜진 저울이 없습니다.", Toast.LENGTH_SHORT).show()
+        } else {
+            statusText.text = "상태: 저울 ${scannedScales.size}대 발견 (목록에서 선택)"
+        }
+    }
+
+    private val reconnectRunnable = Runnable {
+        val mac = selectedMac ?: return@Runnable
+        reconnectByAddress(mac)
+    }
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { granted ->
         if (granted.values.all { it }) {
-            startBleScan()
+            startBleScanForPicker()
         } else {
             statusText.text = "블루투스 권한이 필요합니다."
         }
@@ -125,7 +157,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         scroll.addView(root)
 
         statusText = TextView(this).apply {
-            text = "상태: 연결 대기"
+            text = if (selectedMac != null) {
+                "상태: 연결 대기 (최근 저울: $selectedMac)"
+            } else {
+                "상태: 연결 대기"
+            }
             textSize = 15f
         }
         liveWeightText = TextView(this).apply {
@@ -143,7 +179,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             orientation = LinearLayout.HORIZONTAL
         }
         val connectBtn = Button(this).apply {
-            text = "저울 연결"
+            text = "저울 선택 / 연결"
             setOnClickListener { ensurePermissionsAndScan() }
         }
         val startTrackBtn = Button(this).apply {
@@ -340,6 +376,63 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         )
     }
 
+    private fun showEditRuleDialog(index: Int, rule: GradeRule) {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        val nameInput = EditText(this).apply {
+            hint = "등급명"
+            setText(rule.name)
+        }
+        val minInput = EditText(this).apply {
+            hint = "최소 g"
+            setText(rule.minG.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        val maxInput = EditText(this).apply {
+            hint = "최대 g"
+            setText(rule.maxG.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        layout.addView(nameInput)
+        layout.addView(minInput)
+        layout.addView(maxInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("등급 구간 수정")
+            .setView(layout)
+            .setPositiveButton("저장") { _, _ ->
+                val newName = nameInput.text.toString().trim()
+                val newMin = minInput.text.toString().toDoubleOrNull()
+                val newMax = maxInput.text.toString().toDoubleOrNull()
+                if (newName.isEmpty() || newMin == null || newMax == null || newMin >= newMax) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "등급명과 최소 < 최대 무게를 확인하세요.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@setPositiveButton
+                }
+                if (newName != rule.name) {
+                    val oldStat = gradeStats.remove(rule.name)
+                    if (oldStat != null) {
+                        val target = gradeStats.getOrPut(newName) { GradeStat() }
+                        target.count += oldStat.count
+                        target.totalWeightG += oldStat.totalWeightG
+                        saveStats()
+                    }
+                }
+                gradeRules[index] = GradeRule(newName, newMin, newMax)
+                gradeRules.sortByDescending { it.minG }
+                saveRules()
+                renderRules()
+                renderStats()
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
     private fun renderRules() {
         rulesContainer.removeAllViews()
         gradeRules.forEachIndexed { index, rule ->
@@ -354,10 +447,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             val testBtn = Button(this).apply {
                 text = "음성"
+                minimumWidth = 0
+                minWidth = 0
+                setPadding(20, 0, 20, 0)
                 setOnClickListener { speak(rule.name) }
+            }
+            val editBtn = Button(this).apply {
+                text = "수정"
+                minimumWidth = 0
+                minWidth = 0
+                setPadding(20, 0, 20, 0)
+                setOnClickListener { showEditRuleDialog(index, rule) }
             }
             val delBtn = Button(this).apply {
                 text = "삭제"
+                minimumWidth = 0
+                minWidth = 0
+                setPadding(20, 0, 20, 0)
                 setOnClickListener {
                     gradeRules.removeAt(index)
                     saveRules()
@@ -367,6 +473,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
             row.addView(label, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             row.addView(testBtn)
+            row.addView(editBtn)
             row.addView(delBtn)
             rulesContainer.addView(row)
         }
@@ -377,6 +484,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         windowSize = prefs.getInt(KEY_WINDOW_SIZE, DEFAULT_WINDOW_SIZE).coerceIn(2, 20)
         val savedSpread = prefs.getFloat(KEY_MAX_SPREAD, DEFAULT_MAX_SPREAD.toFloat()).toDouble()
         maxSpread = if (savedSpread > 0.0) savedSpread else DEFAULT_MAX_SPREAD
+        selectedMac = prefs.getString(KEY_SELECTED_MAC, null)
     }
 
     private fun saveSettings() {
@@ -384,6 +492,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .edit()
             .putInt(KEY_WINDOW_SIZE, windowSize)
             .putFloat(KEY_MAX_SPREAD, maxSpread.toFloat())
+            .apply()
+    }
+
+    private fun saveSelectedMac(mac: String) {
+        selectedMac = mac
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_SELECTED_MAC, mac)
             .apply()
     }
 
@@ -482,25 +598,64 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missing.isEmpty()) {
-            startBleScan()
+            startBleScanForPicker()
         } else {
             permissionLauncher.launch(missing.toTypedArray())
         }
     }
 
+    private fun refreshScanDialogList() {
+        val sorted = scannedScales.values.sortedByDescending { it.rssi }
+        scanDialogLabels.clear()
+        scanDialogAddresses.clear()
+        sorted.forEach { item ->
+            val savedTag = if (item.address == selectedMac) " [최근]" else ""
+            scanDialogLabels.add("${item.name}$savedTag\n${item.address} (${item.rssi} dBm)")
+            scanDialogAddresses.add(item.address)
+        }
+        scanDialogAdapter?.notifyDataSetChanged()
+    }
+
+    private fun showScalePickerDialog() {
+        scanDialog?.dismiss()
+        scanDialogLabels.clear()
+        scanDialogAddresses.clear()
+        val adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, scanDialogLabels)
+        scanDialogAdapter = adapter
+
+        scanDialog = AlertDialog.Builder(this)
+            .setTitle("연결할 저울 선택")
+            .setAdapter(adapter) { _, which ->
+                val address = scanDialogAddresses.getOrNull(which) ?: return@setAdapter
+                val chosen = scannedScales[address] ?: return@setAdapter
+                stopBleScan()
+                connectToDevice(chosen.device)
+            }
+            .setNegativeButton("닫기") { _, _ ->
+                stopBleScan()
+            }
+            .setOnCancelListener {
+                stopBleScan()
+            }
+            .show()
+    }
+
     @SuppressLint("MissingPermission")
-    private fun startBleScan() {
+    private fun startBleScanForPicker() {
         val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         val scanner = manager.adapter?.bluetoothLeScanner ?: run {
             statusText.text = "상태: 블루투스를 켜주세요."
             return
         }
-        if (isScanning) return
+        mainHandler.removeCallbacks(reconnectRunnable)
+        stopBleScan()
+        scannedScales.clear()
+        showScalePickerDialog()
+
         isScanning = true
-        statusText.text = "상태: MY_SCALE 검색 중..."
+        statusText.text = "상태: 주변 저울 검색 중..."
 
         val filters = listOf(
-            ScanFilter.Builder().setDeviceAddress(TARGET_MAC).build(),
             ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE_UUID)).build()
         )
         val settings = ScanSettings.Builder()
@@ -508,23 +663,63 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .build()
 
         scanner.startScan(filters, settings, scanCallback)
+        mainHandler.removeCallbacks(stopScanRunnable)
+        mainHandler.postDelayed(stopScanRunnable, SCAN_TIMEOUT_MS)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopBleScan() {
+        mainHandler.removeCallbacks(stopScanRunnable)
+        if (!isScanning) return
+        isScanning = false
+        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        manager.adapter?.bluetoothLeScanner?.stopScan(scanCallback)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectToDevice(device: BluetoothDevice) {
+        saveSelectedMac(device.address)
+        statusText.text = "상태: 연결 중 (${device.address})"
+        bluetoothGatt?.close()
+        bluetoothGatt = device.connectGatt(
+            this,
+            false,
+            gattCallback,
+            BluetoothDevice.TRANSPORT_LE
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun reconnectByAddress(mac: String) {
+        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
+        val adapter = manager.adapter ?: return
+        if (!adapter.isEnabled) return
+        val device = runCatching { adapter.getRemoteDevice(mac) }.getOrNull() ?: return
+        statusText.text = "상태: 재연결 시도 중 ($mac)"
+        bluetoothGatt?.close()
+        bluetoothGatt = device.connectGatt(
+            this,
+            false,
+            gattCallback,
+            BluetoothDevice.TRANSPORT_LE
+        )
     }
 
     private val scanCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            if (!isScanning) return
-            isScanning = false
-            val manager = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
-            manager.adapter?.bluetoothLeScanner?.stopScan(this)
-            mainHandler.post { statusText.text = "상태: 연결 중 (${result.device.address})" }
-            bluetoothGatt?.close()
-            bluetoothGatt = result.device.connectGatt(
-                this@MainActivity,
-                false,
-                gattCallback,
-                BluetoothDevice.TRANSPORT_LE
-            )
+            val device = result.device
+            val address = device.address ?: return
+            val devName = result.scanRecord?.deviceName ?: device.name ?: "MY_SCALE"
+            mainHandler.post {
+                val existing = scannedScales[address]
+                if (existing != null) {
+                    existing.rssi = result.rssi
+                } else {
+                    scannedScales[address] = ScannedScale(device, devName, address, result.rssi)
+                }
+                refreshScanDialogList()
+            }
         }
     }
 
@@ -532,11 +727,22 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                mainHandler.post { statusText.text = "상태: 연결됨 (서비스 탐색 중)" }
+                mainHandler.removeCallbacks(reconnectRunnable)
+                mainHandler.post { statusText.text = "상태: 연결됨 (${gatt.device.address})" }
                 gatt.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                mainHandler.post { statusText.text = "상태: 연결 끊김 (재연결 대기)" }
-                mainHandler.postDelayed({ startBleScan() }, 1500)
+                val target = selectedMac
+                mainHandler.post {
+                    statusText.text = if (target != null) {
+                        "상태: 연결 끊김 ($target 재연결 대기)"
+                    } else {
+                        "상태: 연결 끊김"
+                    }
+                }
+                if (target != null) {
+                    mainHandler.removeCallbacks(reconnectRunnable)
+                    mainHandler.postDelayed(reconnectRunnable, 1500)
+                }
             }
         }
 
@@ -554,7 +760,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 @Suppress("DEPRECATION")
                 gatt.writeDescriptor(descriptor)
             }
-            mainHandler.post { statusText.text = "상태: 수신 중 (0xFFB2)" }
+            mainHandler.post { statusText.text = "상태: 수신 중 (${gatt.device.address})" }
         }
 
         override fun onCharacteristicChanged(
@@ -644,6 +850,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        stopBleScan()
+        scanDialog?.dismiss()
+        mainHandler.removeCallbacks(reconnectRunnable)
         bluetoothGatt?.close()
         tts?.stop()
         tts?.shutdown()
