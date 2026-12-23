@@ -130,6 +130,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         buildUi()
         renderStats()
         renderRules()
+
+        tryAutoReconnectOnStart()
     }
 
     override fun onInit(status: Int) {
@@ -586,6 +588,23 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun classifyWeight(weightG: Double): String {
         return gradeRules.firstOrNull { weightG >= it.minG && weightG < it.maxG }?.name ?: "미분류"
+    }
+
+    private fun hasBlePermissions(): Boolean {
+        val required = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        return required.all {
+            ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun tryAutoReconnectOnStart() {
+        val mac = selectedMac ?: return
+        if (!hasBlePermissions()) return
+        mainHandler.postDelayed({ reconnectByAddress(mac) }, 500)
     }
 
     private fun ensurePermissionsAndScan() {
