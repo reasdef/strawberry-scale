@@ -2,13 +2,7 @@ package com.example.strawberryscale
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.bluetooth.BluetoothDevice
-import android.bluetooth.BluetoothGatt
-import android.bluetooth.BluetoothGattCallback
-import android.bluetooth.BluetoothGattCharacteristic
-import android.bluetooth.BluetoothGattDescriptor
-import android.bluetooth.BluetoothManager
-import android.bluetooth.BluetoothProfile
+import android.bluetooth.*
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
@@ -24,12 +18,7 @@ import android.speech.tts.TextToSpeech
 import android.text.InputType
 import android.view.Gravity
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import android.widget.Toast
+import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -37,6 +26,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.round
 
 data class GradeRule(
     val name: String,
@@ -53,6 +43,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val TARGET_MAC = "D0:5C:00:0A:4E:9E"
         private const val PREFS_NAME = "strawberry_grade_prefs"
         private const val KEY_RULES = "grade_rules_json"
+        private const val KEY_WINDOW_SIZE = "stable_window_size"
+        private const val KEY_MAX_SPREAD = "stable_max_spread"
+        private const val DEFAULT_WINDOW_SIZE = 3
+        private const val DEFAULT_MAX_SPREAD = 0.5
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -63,6 +57,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private val gradeRules = mutableListOf<GradeRule>()
     private val stableWindow = ArrayDeque<Double>()
+    private var windowSize = DEFAULT_WINDOW_SIZE
+    private var maxSpread = DEFAULT_MAX_SPREAD
     private var latestStableWeight: Double? = null
     private var prevStableWeight: Double? = null
     private var isTracking = false
@@ -78,7 +74,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (granted.values.all { it }) {
             startBleScan()
         } else {
-            statusText.text = "상태: 블루투스 권한이 필요합니다."
+            statusText.text = "블루투스 권한이 필요합니다."
         }
     }
 
@@ -87,6 +83,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         tts = TextToSpeech(this, this)
+        loadSettings()
         loadRules()
         buildUi()
         renderRules()
@@ -106,6 +103,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "grade_${System.nanoTime()}")
     }
 
+    private fun roundHalfG(value: Double): Double = round(value * 2.0) / 2.0
+
     private fun buildUi() {
         val scroll = ScrollView(this)
         val root = LinearLayout(this).apply {
@@ -119,7 +118,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             textSize = 15f
         }
         liveWeightText = TextView(this).apply {
-            text = "현재 무게: 0.00 g"
+            text = "현재 무게: 0.0 g"
             textSize = 26f
             setPadding(0, 12, 0, 8)
         }
@@ -144,7 +143,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     prevStableWeight = cur
                     isTracking = true
                     speak("선별 시작")
-                    lastPickedText.text = String.format(Locale.KOREA, "기준 무게: %.2f g", cur)
+                    lastPickedText.text = String.format(
+                        Locale.KOREA,
+                        "기준 무게: %.1f g",
+                        roundHalfG(cur)
+                    )
                 } else {
                     Toast.makeText(this@MainActivity, "먼저 저울을 연결해 주세요.", Toast.LENGTH_SHORT).show()
                 }
@@ -152,6 +155,55 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         btnRow.addView(connectBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         btnRow.addView(startTrackBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val stabilityTitle = TextView(this).apply {
+            text = "안정화 판정 설정 (저장 개수 / 허용 오차 g)"
+            textSize = 16f
+            setPadding(0, 28, 0, 8)
+        }
+        val stabilityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val sizeInput = EditText(this).apply {
+            hint = "개수 (2~20)"
+            setText(windowSize.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val spreadInput = EditText(this).apply {
+            hint = "허용 g (예: 0.5)"
+            setText(maxSpread.toString())
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        }
+        val saveStabilityBtn = Button(this).apply {
+            text = "적용"
+            setOnClickListener {
+                val newSize = sizeInput.text.toString().toIntOrNull()
+                val newSpread = spreadInput.text.toString().toDoubleOrNull()
+                if (newSize == null || newSize !in 2..20 || newSpread == null || newSpread <= 0.0) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "개수는 2~20, 허용 오차는 0보다 큰 숫자로 입력하세요.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@setOnClickListener
+                }
+                windowSize = newSize
+                maxSpread = newSpread
+                while (stableWindow.size > windowSize) {
+                    stableWindow.removeFirst()
+                }
+                saveSettings()
+                Toast.makeText(
+                    this@MainActivity,
+                    "적용됨: ${windowSize}개 / ${maxSpread}g",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        stabilityRow.addView(sizeInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        stabilityRow.addView(spreadInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        stabilityRow.addView(saveStabilityBtn)
 
         val sectionTitle = TextView(this).apply {
             text = "등급별 무게 구간 설정 (이상 ~ 미만, g)"
@@ -196,6 +248,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         root.addView(liveWeightText)
         root.addView(lastPickedText)
         root.addView(btnRow)
+        root.addView(stabilityTitle)
+        root.addView(stabilityRow)
         root.addView(sectionTitle)
         root.addView(rulesContainer)
         root.addView(addNameInput)
@@ -235,6 +289,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             row.addView(delBtn)
             rulesContainer.addView(row)
         }
+    }
+
+    private fun loadSettings() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        windowSize = prefs.getInt(KEY_WINDOW_SIZE, DEFAULT_WINDOW_SIZE).coerceIn(2, 20)
+        val savedSpread = prefs.getFloat(KEY_MAX_SPREAD, DEFAULT_MAX_SPREAD.toFloat()).toDouble()
+        maxSpread = if (savedSpread > 0.0) savedSpread else DEFAULT_MAX_SPREAD
+    }
+
+    private fun saveSettings() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_WINDOW_SIZE, windowSize)
+            .putFloat(KEY_MAX_SPREAD, maxSpread.toFloat())
+            .apply()
     }
 
     private fun loadRules() {
@@ -415,14 +484,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun handlePacket(bytes: ByteArray) {
         val weightG = parseMyScalePacket(bytes) ?: return
         mainHandler.post {
-            liveWeightText.text = String.format(Locale.KOREA, "현재 무게: %.2f g", weightG)
+            liveWeightText.text = String.format(Locale.KOREA, "현재 무게: %.1f g", roundHalfG(weightG))
 
             stableWindow.addLast(weightG)
-            if (stableWindow.size > 5) stableWindow.removeFirst()
-            if (stableWindow.size < 5) return@post
+            while (stableWindow.size > windowSize) {
+                stableWindow.removeFirst()
+            }
+            if (stableWindow.size < windowSize) return@post
 
             val spread = (stableWindow.maxOrNull() ?: 0.0) - (stableWindow.minOrNull() ?: 0.0)
-            if (spread > 0.35) return@post
+            if (spread > maxSpread) return@post
 
             val stable = stableWindow.average()
             latestStableWeight = stable
@@ -436,8 +507,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val picked = prev - stable
             if (picked >= 4.0) {
                 val grade = classifyWeight(picked)
-                lastPickedText.text = String.format(Locale.KOREA, "최근 선별: %s (%.2f g)", grade, picked)
-                speak(grade)
+                lastPickedText.text = String.format(
+                    Locale.KOREA,
+                    "최근 선별: %s (%.1f g)",
+                    grade,
+                    roundHalfG(picked)
+                )
+                if (grade != "미분류") {
+                    speak(grade)
+                }
                 prevStableWeight = stable
             } else if (stable > prev + 4.0) {
                 prevStableWeight = stable
