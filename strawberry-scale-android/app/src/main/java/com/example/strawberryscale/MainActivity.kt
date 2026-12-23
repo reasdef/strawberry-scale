@@ -34,6 +34,11 @@ data class GradeRule(
     val maxG: Double
 )
 
+data class GradeStat(
+    var count: Int = 0,
+    var totalWeightG: Double = 0.0
+)
+
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     companion object {
@@ -45,6 +50,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         private const val KEY_RULES = "grade_rules_json"
         private const val KEY_WINDOW_SIZE = "stable_window_size"
         private const val KEY_MAX_SPREAD = "stable_max_spread"
+        private const val KEY_STATS = "grade_stats_json"
         private const val DEFAULT_WINDOW_SIZE = 3
         private const val DEFAULT_MAX_SPREAD = 0.5
     }
@@ -56,6 +62,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var ttsReady = false
 
     private val gradeRules = mutableListOf<GradeRule>()
+    private val gradeStats = linkedMapOf<String, GradeStat>()
     private val stableWindow = ArrayDeque<Double>()
     private var windowSize = DEFAULT_WINDOW_SIZE
     private var maxSpread = DEFAULT_MAX_SPREAD
@@ -66,6 +73,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var statusText: TextView
     private lateinit var liveWeightText: TextView
     private lateinit var lastPickedText: TextView
+    private lateinit var totalSummaryText: TextView
+    private lateinit var statsContainer: LinearLayout
     private lateinit var rulesContainer: LinearLayout
 
     private val permissionLauncher = registerForActivityResult(
@@ -85,7 +94,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         tts = TextToSpeech(this, this)
         loadSettings()
         loadRules()
+        loadStats()
         buildUi()
+        renderStats()
         renderRules()
     }
 
@@ -155,6 +166,36 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         btnRow.addView(connectBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         btnRow.addView(startTrackBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val statsHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 28, 0, 8)
+        }
+        val statsTitle = TextView(this).apply {
+            text = "등급별 누적 현황"
+            textSize = 16f
+        }
+        val resetStatsBtn = Button(this).apply {
+            text = "누적 초기화"
+            setOnClickListener {
+                gradeStats.clear()
+                saveStats()
+                renderStats()
+                Toast.makeText(this@MainActivity, "누적 개수와 총 무게를 초기화했습니다.", Toast.LENGTH_SHORT).show()
+            }
+        }
+        statsHeaderRow.addView(statsTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        statsHeaderRow.addView(resetStatsBtn)
+
+        totalSummaryText = TextView(this).apply {
+            text = "전체 합계: 0개 / 0.0 g"
+            textSize = 16f
+            setPadding(0, 2, 0, 6)
+        }
+        statsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
 
         val stabilityTitle = TextView(this).apply {
             text = "안정화 판정 설정 (저장 개수 / 허용 오차 g)"
@@ -238,6 +279,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 gradeRules.sortByDescending { it.minG }
                 saveRules()
                 renderRules()
+                renderStats()
                 addNameInput.text.clear()
                 addMinInput.text.clear()
                 addMaxInput.text.clear()
@@ -248,6 +290,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         root.addView(liveWeightText)
         root.addView(lastPickedText)
         root.addView(btnRow)
+        root.addView(statsHeaderRow)
+        root.addView(totalSummaryText)
+        root.addView(statsContainer)
         root.addView(stabilityTitle)
         root.addView(stabilityRow)
         root.addView(sectionTitle)
@@ -258,6 +303,41 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         root.addView(addBtn)
 
         setContentView(scroll)
+    }
+
+    private fun renderStats() {
+        statsContainer.removeAllViews()
+        val orderedNames = linkedSetOf<String>()
+        gradeRules.forEach { orderedNames.add(it.name) }
+        gradeStats.keys.forEach { orderedNames.add(it) }
+
+        var allCount = 0
+        var allWeight = 0.0
+
+        orderedNames.forEach { name ->
+            val stat = gradeStats[name] ?: GradeStat()
+            allCount += stat.count
+            allWeight += stat.totalWeightG
+            val row = TextView(this).apply {
+                text = String.format(
+                    Locale.KOREA,
+                    "• %s : %d개 / %.1f g",
+                    name,
+                    stat.count,
+                    roundHalfG(stat.totalWeightG)
+                )
+                textSize = 15f
+                setPadding(8, 2, 0, 2)
+            }
+            statsContainer.addView(row)
+        }
+
+        totalSummaryText.text = String.format(
+            Locale.KOREA,
+            "전체 합계: %d개 / %.1f g",
+            allCount,
+            roundHalfG(allWeight)
+        )
     }
 
     private fun renderRules() {
@@ -282,6 +362,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     gradeRules.removeAt(index)
                     saveRules()
                     renderRules()
+                    renderStats()
                 }
             }
             row.addView(label, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -303,6 +384,40 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             .edit()
             .putInt(KEY_WINDOW_SIZE, windowSize)
             .putFloat(KEY_MAX_SPREAD, maxSpread.toFloat())
+            .apply()
+    }
+
+    private fun loadStats() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_STATS, null)
+        gradeStats.clear()
+        if (raw.isNullOrBlank()) return
+        val obj = JSONObject(raw)
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val entry = obj.getJSONObject(key)
+            gradeStats[key] = GradeStat(
+                count = entry.optInt("count", 0),
+                totalWeightG = entry.optDouble("totalWeightG", 0.0)
+            )
+        }
+    }
+
+    private fun saveStats() {
+        val obj = JSONObject()
+        gradeStats.forEach { (name, stat) ->
+            obj.put(
+                name,
+                JSONObject().apply {
+                    put("count", stat.count)
+                    put("totalWeightG", stat.totalWeightG)
+                }
+            )
+        }
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_STATS, obj.toString())
             .apply()
     }
 
@@ -514,6 +629,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     roundHalfG(picked)
                 )
                 if (grade != "미분류") {
+                    val stat = gradeStats.getOrPut(grade) { GradeStat() }
+                    stat.count += 1
+                    stat.totalWeightG += picked
+                    saveStats()
+                    renderStats()
                     speak(grade)
                 }
                 prevStableWeight = stable
